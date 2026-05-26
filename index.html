@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Skeemers Potluck Builder</title>
+<style>
+  body {
+    font-family: trebuchet ms, sans-serif;
+    background: #fefefe;
+    color: #333;
+    max-width: 900px;
+    margin: 40px auto;
+    padding: 0 20px;
+    line-height: 1.5;
+  }
+  h1 {
+    color: #822874;
+    letter-spacing: 4pt;
+    text-transform: uppercase;
+    font-size: 14pt;
+  }
+  .panel {
+    border: 1px solid #eee;
+    background: #fff;
+    padding: 20px;
+    margin: 20px 0;
+    border-radius: 4px;
+  }
+  button {
+    background: #822874;
+    color: #fff;
+    border: 0;
+    padding: 10px 18px;
+    cursor: pointer;
+    font-family: inherit;
+    border-radius: 3px;
+  }
+  button:disabled { background: #ccc; cursor: not-allowed; }
+  button.secondary { background: #636363; }
+  textarea {
+    width: 100%;
+    height: 260px;
+    font-family: monospace;
+    font-size: 11px;
+    box-sizing: border-box;
+  }
+  .files { margin: 10px 0; font-size: 13px; color: #555; }
+  .files li { margin: 2px 0; }
+  iframe {
+    width: 100%;
+    height: 500px;
+    border: 1px solid #eee;
+    background: #fff;
+  }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .error { color: #b00; font-size: 13px; margin-top: 8px; }
+  .hint { font-size: 12px; color: #888; }
+</style>
+</head>
+<body>
+
+<h1>Skeemers Potluck Builder</h1>
+<p>Upload one or more CSVs formatted like <code>Skeemer_Sheets.csv</code>. Categories with the same name are merged across files. Output matches the <code>Skeemers.html</code> potluck layout.</p>
+
+<div class="panel">
+  <div class="row">
+    <input type="file" id="files" accept=".csv,text/csv" multiple>
+    <button id="generate">Generate HTML</button>
+    <button id="download" class="secondary" disabled>Download HTML</button>
+  </div>
+  <ul class="files" id="filelist"></ul>
+  <div class="error" id="error"></div>
+  <p class="hint">Category rows have only the first column filled (e.g. <code>UC P2</code>). Pet rows are <code>Pet Name, Info, Owner, Training?</code>. Blank rows are ignored.</p>
+</div>
+
+<div class="panel">
+  <strong>Preview</strong>
+  <iframe id="preview"></iframe>
+</div>
+
+<div class="panel">
+  <strong>Source</strong>
+  <textarea id="source" readonly placeholder="Generated HTML will appear here..."></textarea>
+</div>
+
+<script>
+function parseCSV(text) {
+  const rows = [];
+  let row = [];
+  let cur = '';
+  let inQuotes = false;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { cur += '"'; i += 2; continue; }
+        inQuotes = false; i++; continue;
+      }
+      cur += ch; i++;
+    } else {
+      if (ch === '"') { inQuotes = true; i++; }
+      else if (ch === ',') { row.push(cur); cur = ''; i++; }
+      else if (ch === '\r' || ch === '\n') {
+        row.push(cur); cur = ''; rows.push(row); row = [];
+        if (ch === '\r' && text[i + 1] === '\n') i += 2; else i++;
+      } else { cur += ch; i++; }
+    }
+  }
+  if (cur.length > 0 || row.length > 0) { row.push(cur); rows.push(row); }
+  return rows;
+}
+
+function parseSkeemerCSV(text) {
+  const rows = parseCSV(text);
+  const categories = [];
+  let current = null;
+  for (let i = 0; i < rows.length; i++) {
+    if (i === 0) continue;
+    const cells = rows[i].map(c => (c || '').trim());
+    while (cells.length < 5) cells.push('');
+    const [petName, info, owner, training] = cells;
+    if (!petName && !info && !owner && !training) { continue; }
+    if (petName && !info && !owner && !training) {
+      current = { name: petName, pets: [] };
+      categories.push(current);
+      continue;
+    }
+    if (!current) {
+      current = { name: 'UNCATEGORIZED', pets: [] };
+      categories.push(current);
+    }
+    current.pets.push({ name: petName, info, owner, training });
+  }
+  return categories;
+}
+
+function mergeCategories(lists) {
+  const map = new Map();
+  const order = [];
+  for (const list of lists) {
+    for (const cat of list) {
+      if (!map.has(cat.name)) {
+        map.set(cat.name, { name: cat.name, pets: [] });
+        order.push(cat.name);
+      }
+      map.get(cat.name).pets.push(...cat.pets);
+    }
+  }
+  return order.map(n => map.get(n));
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderPet(pet) {
+  const name = pet.name.trim();
+  const owner = pet.owner.trim();
+  const subject = encodeURIComponent(name);
+  const recipient = encodeURIComponent(owner);
+  const link = owner
+    ? `<a href="https://www.neopets.com/neomessages.phtml?type=send&amp;recipient=${recipient}&amp;subject=${subject}">${escapeHtml(name)}</a>`
+    : escapeHtml(name);
+  const info = pet.info ? ` - ${escapeHtml(pet.info)}` : '';
+  return `${link}${info}<br>`;
+}
+
+function renderCategoryCell(cat) {
+  const pets = cat.pets.map(renderPet).join('\n');
+  return `<td width="30%" style="vertical-align: top;">\n<h1>${escapeHtml(cat.name)}</h1><br>\n${pets}\n</td>`;
+}
+
+function renderTable(categories) {
+  const rows = [];
+  for (let i = 0; i < categories.length; i += 3) {
+    const chunk = categories.slice(i, i + 3);
+    const cells = [];
+    for (let j = 0; j < chunk.length; j++) {
+      cells.push(renderCategoryCell(chunk[j]));
+      cells.push('<td width="5%"></td>');
+    }
+    rows.push(`<tr>\n${cells.join('\n')}\n</tr>`);
+  }
+  return `<table style="visibility: visible;">\n${rows.join('\n\n')}\n</table>`;
+}
+
+function buildHTML(categories) {
+  const table = renderTable(categories);
+  return `<style>
+table {
+\tvisibility: hidden;
+}
+body, div, td, b {
+\tfont-size: 10pt !important;
+\tfont-family: trebuchet ms;
+\tline-height: 12pt;
+\ttext-decoration: none;
+\tfont-weight: normal;
+}
+body, div, td {
+\tcolor: #000000 !important;
+}
+b {
+\tcolor: purple;
+}
+b a:hover {
+\tcolor: #cdcdcd;
+}
+a:hover, a:visited, a:active, a:link {
+\tcolor: #636363;
+\ttext-decoration: none;
+}
+body {
+\tbackground: #fefefe;
+}
+h1 {
+\ttext-align: left;
+\tfont-family: trebuchet ms;
+\tcolor: #822874;
+\tfont-size: 12pt !important;
+\tfont-weight: bold;
+\tletter-spacing: 5pt;
+\tmargin: 20px 0px 10px 0px;
+\ttext-transform: uppercase;
+\ttext-indent: 10px;
+}
+.content {
+\twidth: 855px;
+\tmargin: auto;
+}
+.item {
+\tvertical-align: top;
+\tdisplay: inline-block;
+\ttext-align: center;
+\twidth: 110px;
+\tmargin: 10px 5px 5px 10px;
+\tbackground: url("http://i.imgur.com/Iobauhu.png") no-repeat 60% 60px;
+}
+.item img {
+\twidth: 60px;
+\theight: auto;
+\tpadding: 2px;
+\tdisplay: block;
+\tmargin: auto;
+\tmargin-bottom: 5px;
+\tborder: 1px solid #f5f5f5;
+\tbackground: #fff;
+}
+blockquote {
+\tborder: 1px solid #f5f5f5;
+\tmargin: 40px 0px 40px 10px;
+\tpadding: 25px 50px;
+\tbackground: #fff;
+\ttext-align: justify;
+}
+.wishes {
+\twidth: 100%;
+\tmargin: 40px 0px 40px 10px;
+\tborder: 1px solid #f5f5f5;
+\tpadding: 1%;
+\theight: 75%;
+\tdisplay: block;
+\toverflow: hidden;
+}
+.wishes:hover {
+\toverflow: auto;
+}
+.granted {
+\twidth: 100%;
+\tmargin: 40px 0px 40px 10px;
+\tborder: 1px solid #f5f5f5;
+\tpadding: 1%;
+\theight: 30%;
+\tdisplay: block;
+\toverflow: hidden;
+}
+.granted:hover {
+\toverflow: auto;
+}
+.logo {
+\twidth: 200px;
+\theight: 200px;
+\tdisplay: -blocked- block;
+\tmargin: 0 8px 8px 0;
+}
+.hr {
+}
+</style><div class="content">
+
+<blockquote>
+
+<img src="http://i.postimg.cc/t4cWbSBR/logo_200x200.png" class="logo" style="float: left;"><h1>Skeem Guild PC Potluck</h1>
+
+<p>Ever felt like browsing a pot page but nothing is on?<br> Well, welcome to the Skeem Potluck.<br><br>
+We've brought all our UFT pets together rather than having a wall of text on the boards.<br><br>
+If you are interested, please click on the pet name to neomail the owner of the pet or post on the active board we might have up. These pets are owned by various Skeemers, so it may take a little bit for them to get back to you, especially with time differences.<br><br>
+Scroll down in the box below to see more pets!<br></p><div align="center"><a href="/~babalawn"><img src="http://i.postimg.cc/4yMrCmWZ/skeem-home3button.gif"></a>
+
+
+
+<span class="wishes" style="background: #f9f9f9;">
+${table}</span></div></blockquote></div>
+`;
+}
+
+function readFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsText(file);
+  });
+}
+
+const filesInput = document.getElementById('files');
+const fileList = document.getElementById('filelist');
+const errorEl = document.getElementById('error');
+const sourceEl = document.getElementById('source');
+const previewEl = document.getElementById('preview');
+const downloadBtn = document.getElementById('download');
+const generateBtn = document.getElementById('generate');
+
+let lastOutput = '';
+
+filesInput.addEventListener('change', () => {
+  fileList.innerHTML = '';
+  for (const f of filesInput.files) {
+    const li = document.createElement('li');
+    li.textContent = `${f.name} (${f.size} bytes)`;
+    fileList.appendChild(li);
+  }
+});
+
+generateBtn.addEventListener('click', async () => {
+  errorEl.textContent = '';
+  const files = Array.from(filesInput.files || []);
+  if (files.length === 0) { errorEl.textContent = 'Pick at least one CSV file.'; return; }
+  try {
+    const lists = [];
+    for (const f of files) {
+      const text = await readFile(f);
+      lists.push(parseSkeemerCSV(text));
+    }
+    const merged = mergeCategories(lists);
+    if (merged.length === 0) { errorEl.textContent = 'No categories found in input.'; return; }
+    const html = buildHTML(merged);
+    lastOutput = html;
+    sourceEl.value = html;
+    previewEl.srcdoc = html;
+    downloadBtn.disabled = false;
+  } catch (e) {
+    errorEl.textContent = 'Error: ' + (e && e.message ? e.message : e);
+  }
+});
+
+downloadBtn.addEventListener('click', () => {
+  if (!lastOutput) return;
+  const blob = new Blob([lastOutput], { type: 'text/html' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'Skeemers.html';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+});
+</script>
+</body>
+</html>
